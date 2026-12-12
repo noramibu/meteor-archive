@@ -12,7 +12,7 @@ concurrency: meteor-archive
 
 jobs:
   download-meteor-client:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     env:
       DOWNLOAD_URL: https://meteorclient.com/api/download?latest
