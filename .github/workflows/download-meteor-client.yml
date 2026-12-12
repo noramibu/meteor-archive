@@ -1,127 +1,74 @@
 name: Download Meteor Client
 
 on:
-  schedule:
-    # Run every 15 minutes (may have delays, so we also use external cron every 15 minutes additionally)
-    - cron: '*/15 * * * *'
-  workflow_dispatch:  # Allows manual triggering from GitHub Actions UI
-  repository_dispatch:  # Allows external services to trigger via API
+  workflow_dispatch:
+  repository_dispatch:
     types: [cron-trigger]
 
 permissions:
-  contents: write  # Required to commit and push
+  contents: write
+
+concurrency: meteor-archive
 
 jobs:
   download-meteor-client:
     runs-on: ubuntu-latest
-    # Accept both scheduled, manual, and external cron triggers
-    if: |
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'repository_dispatch'
-    
+    timeout-minutes: 5
+    env:
+      DOWNLOAD_URL: https://meteorclient.com/api/download?latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        
-      - name: Download Meteor Client
-        id: download
+      - name: Check latest build
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "Downloading latest Meteor Client build..."
-          
-          # Try to download with filename from Content-Disposition header
-          curl -L -J -O "https://meteorclient.com/api/download?latest" || {
-            # Fallback: download without filename header
-            curl -L -o meteor-client-temp.jar "https://meteorclient.com/api/download?latest"
-            
-            # Extract filename from jar metadata
-            TEMP_DIR=$(mktemp -d)
-            unzip -q meteor-client-temp.jar -d "$TEMP_DIR" 2>/dev/null || true
-            
-            # Try to get version from fabric.mod.json
-            if [ -f "$TEMP_DIR/fabric.mod.json" ]; then
-              VERSION=$(grep -o '"version"[^,}]*' "$TEMP_DIR/fabric.mod.json" | head -1 | sed 's/.*"version"[^"]*"\([^"]*\)".*/\1/' | tr -d '"' | tr -d ' ' | tr -d ',')
-            elif [ -f "$TEMP_DIR/META-INF/maven/com.github.meteorclient/meteor-client/pom.properties" ]; then
-              VERSION=$(grep "^version=" "$TEMP_DIR/META-INF/maven/com.github.meteorclient/meteor-client/pom.properties" | cut -d'=' -f2 | tr -d '\r' | tr -d '\n')
-            fi
-            
-            rm -rf "$TEMP_DIR"
-            
-            if [ ! -z "$VERSION" ]; then
-              FILENAME="meteor-client-${VERSION}.jar"
-              mv meteor-client-temp.jar "$FILENAME"
-            else
-              # Last resort: check if any jar file was downloaded
-              if [ -f meteor-client-temp.jar ]; then
-                FILENAME="meteor-client-unknown-$(date +%s).jar"
-                mv meteor-client-temp.jar "$FILENAME"
-              else
-                echo "Error: Failed to download file"
-                exit 1
-              fi
-            fi
-          }
-          
-          # Get the actual filename (either from curl -J or from our fallback)
-          FILENAME=$(ls -1 *.jar 2>/dev/null | head -1)
-          if [ -z "$FILENAME" ]; then
-            echo "Error: Could not determine filename"
+          headers=$(curl -fsSIL --retry 2 --max-time 20 "$DOWNLOAD_URL")
+          filename=$(sed -nE 's/^content-disposition:.*filename="?([^";[:space:]]+).*/\1/ip' <<< "$headers" | tail -1)
+          if [[ ! $filename =~ ^meteor-client-([0-9]+(\.[0-9]+)+)-([0-9]+)\.jar$ ]]; then
+            echo "Missing or unexpected Meteor build filename" >&2
             exit 1
           fi
-          
-          echo "Detected filename: $FILENAME"
-          echo "filename=$FILENAME" >> $GITHUB_OUTPUT
-          
-          # Extract Minecraft version and build number, including versions such as 26.2.
-          if [[ "$FILENAME" =~ ^meteor-client-([0-9]+(\.[0-9]+)+)-([0-9]+)\.jar$ ]]; then
-            MC_VERSION="${BASH_REMATCH[1]}"
-            BUILD_NUM="${BASH_REMATCH[3]}"
-          else
-            echo "Error: Unexpected filename: $FILENAME"
-            exit 1
-          fi
-          
-          echo "Minecraft version: $MC_VERSION"
-          echo "Build number: $BUILD_NUM"
-          echo "mc_version=$MC_VERSION" >> $GITHUB_OUTPUT
-          echo "build_num=$BUILD_NUM" >> $GITHUB_OUTPUT
-          
-      - name: Create version directory and save file
-        id: save_file
-        run: |
-          FILENAME="${{ steps.download.outputs.filename }}"
-          MC_VERSION="${{ steps.download.outputs.mc_version }}"
-          
-          if [ -z "$MC_VERSION" ]; then
-            echo "Error: Could not extract Minecraft version"
-            exit 1
-          fi
-          
-          # Create directory for Minecraft version
-          mkdir -p "$MC_VERSION"
-          
-          # Check if file already exists
-          if [ -f "$MC_VERSION/$FILENAME" ]; then
-            echo "File $FILENAME already exists in $MC_VERSION/, skipping..."
-            echo "is_new=false" >> $GITHUB_OUTPUT
-            # Remove the downloaded file since we already have it
-            rm -f "$FILENAME"
-          else
-            echo "New file detected: $FILENAME"
-            echo "is_new=true" >> $GITHUB_OUTPUT
-            # Move file to version directory
-            mv "$FILENAME" "$MC_VERSION/"
-            echo "Saved $FILENAME to $MC_VERSION/"
-          fi
-          
-          ls -lh "$MC_VERSION/"
-          
-      - name: Commit and push changes
-        if: steps.save_file.outputs.is_new == 'true'
-        run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
-          git add .
-          git commit -m "Add Meteor Client build ${{ steps.download.outputs.build_num }} for Minecraft ${{ steps.download.outputs.mc_version }}"
-          git push
+          version=${BASH_REMATCH[1]}
+          build=${BASH_REMATCH[3]}
+          path="$version/$filename"
 
+          # Check the current branch without fetching the archive or its contents.
+          status=$(curl -sSI --retry 2 --max-time 20 -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/$path?ref=$GITHUB_REF_NAME")
+          case "$status" in
+            200) echo "Already archived $path" ;;
+            404) echo "path=$path" >> "$GITHUB_OUTPUT"
+                 echo "message=Add Meteor Client build $build for Minecraft $version" >> "$GITHUB_OUTPUT" ;;
+            *) echo "GitHub returned HTTP $status" >&2; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.path != ''
+        with:
+          ref: ${{ github.ref_name }}
+          sparse-checkout: .github
+
+      - name: Archive new build
+        if: steps.check.outputs.path != ''
+        shell: bash
+        env:
+          TARGET: ${{ steps.check.outputs.path }}
+          MESSAGE: ${{ steps.check.outputs.message }}
+        run: |
+          if git ls-files --error-unmatch -- "$TARGET" >/dev/null 2>&1; then
+            echo "Already archived $TARGET"
+            exit 0
+          fi
+
+          # If a newer build appeared since HEAD, never save it under the old name.
+          tmp=$(mktemp -d)
+          (cd "$tmp" && curl -fsSLJO --retry 2 --max-time 90 "$DOWNLOAD_URL")
+          jar="$tmp/${TARGET##*/}"
+          unzip -tq "$jar"
+          mkdir -p "${TARGET%/*}"
+          mv "$jar" "$TARGET"
+          git add --sparse -- "$TARGET"
+          git -c user.name="GitHub Action" -c user.email="action@github.com" commit -m "$MESSAGE"
+          git push
